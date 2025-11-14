@@ -306,6 +306,7 @@ sequenceDiagram
   participant E as Evals
   participant P as GEPA
   participant R as Registry
+  participant B as Observability DB
 
   U->>G: Task (goal, inputs)
   G->>O: Forward
@@ -330,6 +331,9 @@ sequenceDiagram
   O-->>G: response to user
 
   Note over O: log traces (inputs, plan, tool I/O, outputs)
+  O->>B: insert trace + spans
+  E->>B: log eval metrics
+  P->>B: log optimization status
 
   O->>E: submit evals
   E-->>P: metrics + feedback
@@ -345,7 +349,7 @@ sequenceDiagram
 ```mermaid
 flowchart LR
   subgraph live[Live]
-    req[Live Requests] --> traces[Execution Traces (OTel+JSON)]
+    req[Live Requests] --> obsdb[Observability DB (SQLite)]
   end
 
   subgraph datasets[Datasets]
@@ -359,7 +363,7 @@ flowchart LR
     artifact[Ax Artifact (instruction,demos,config)]
   end
 
-  traces --> metrics
+  obsdb --> metrics
   evalset --> metrics
   prodsamp --> metrics
 
@@ -375,7 +379,20 @@ flowchart LR
 
   orch <--> mcphost
   orch <--> httpc
+  orch --> obsdb
 ```
+
+---
+
+## Production Observability & Evals
+
+This blueprint standardizes on the SQLite database defined by `OBS_DB` (schema in `observability/schema.sql`). Instrument the orchestrator and Ax modules so every run emits:
+
+1. **Structured traces** – span per LLM/tool call with prompt/completion hashes, cost, latency.
+2. **Eval metadata** – dataset ID, scenario tags, judge scores (your GEPA metric can be pushed here).
+3. **Promotion signals** – registry version IDs, approval status, rollout channel.
+
+Keep these services off the hot path: the agent runtime posts telemetry asynchronously, while the registry/promotion flow consumes their dashboards and alerts when deciding if a GEPA artifact is safe to ship.
 
 ---
 
@@ -592,19 +609,21 @@ export interface MCPHost {
   call(server: string, method: string, args: unknown): Promise<unknown>;
 }
 
-/** Example: lazy discovery to avoid slow boot. */
+/** Lazy discovery: load server metadata only when needed, then reuse the connection so the router does not ship every tool schema to the LLM. */
 export class InProcessMCPHost implements MCPHost {
   private ready = false;
 
   async discover() {
     if (this.ready) return;
-    // TODO: connect stdio/ws to servers, fetch capabilities
+    // TODO: connect stdio/ws to servers, fetch capabilities + code-exec settings
+    // Consider loading only the tool schemas requested by the plan to lower token cost.
     this.ready = true;
   }
 
   async call(server: string, method: string, args: unknown) {
     if (!this.ready) await this.discover();
     // TODO: route to the right MCP server (weather/fx/news/custom)
+    // For code-exec MCP servers, sandbox execution and forward logs/metrics to observability.
     return { ok: true, server, method, args };
   }
 }

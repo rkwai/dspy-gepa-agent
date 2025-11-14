@@ -17,6 +17,7 @@ Production blueprint for an AI Agent runtime built with Node.js + TypeScript, Ax
 ├─ data/                  # Eval datasets (JSON/JSONL)
 ├─ artifacts/             # Saved Ax/GEPA artifacts & checkpoints
 ├─ registry/              # SQL schema + registry assets
+├─ observability/         # SQLite schema for traces/evals/guardrails
 ├─ .env.example           # Sample environment variables
 ├─ CONTRIBUTING.md        # How to propose updates
 └─ README.md              # (this file)
@@ -35,11 +36,15 @@ If you need ASCII-only diagrams, see the appendix inside `docs/operations.md`.
 ```bash
 npm i -S @ax-llm/ax better-sqlite3
 npm i -D tsx typescript
-cp .env.example .env   # ensure OLLAMA_HOST / REGISTRY_DB
+cp .env.example .env   # ensure OLLAMA_HOST / REGISTRY_DB / OBS_DB
 
 # make sure Ollama is running locally, e.g.
 ollama serve &                # or use the desktop app
 ollama pull llama3.1          # model referenced in docs
+
+# initialize SQLite databases
+sqlite3 registry/experiments.db < registry/schema.sql
+sqlite3 observability/observability.db < observability/schema.sql
 
 # baseline run (after you add the src files from docs/architecture.md)
 npx tsx src/run.ts
@@ -54,5 +59,12 @@ Edit `package.json` to add `dev`, `eval`, and `run` scripts once the TypeScript 
 
 1. Fill in the `src/` modules using the scaffolds in `docs/architecture.md`.
 2. Seed `data/eval.jsonl` with representative cases.
-3. Apply the registry schema (`registry/schema.sql`) to your SQLite database file, then point `REGISTRY_DB` at it.
+3. Apply the registry schema (`registry/schema.sql`) to your SQLite database file and the observability schema (`observability/schema.sql`) to its DB, then point `REGISTRY_DB` / `OBS_DB` at them.
 4. Run the eval + GEPA loop, commit artifacts, and document changes in `CONTRIBUTING.md`.
+
+## Production Takeaways
+
+- **MCP everywhere:** Keep the MCP host + servers, discover tools lazily, enable code-exec only for trusted servers, and reuse connections to lower token and latency costs.
+- **SQLite observability:** Use the schema in `observability/schema.sql` plus a thin wrapper to record traces, spans, eval scores, and guardrail events—no paid SaaS required. Build dashboards or exports directly from this DB and add other sinks later if needed.
+- **Human approval gates:** Treat the SQLite registry as a control plane. Automated optimization proposes artifacts; humans (or policy engines) approve before promotion.
+- **Scoped optimization:** Run GEPA on tightly-bounded modules (router/tool-callers) with solid datasets, then rely on broader A/B tests or heuristics for everything else—matching how production teams combine automation with manual review.

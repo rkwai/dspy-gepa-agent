@@ -16,6 +16,60 @@ The sequence and data-flow diagrams in `docs/architecture.md` visualize this loo
 
 ---
 
+## Observability & Guardrails (SQLite-first)
+
+This blueprint uses a self-contained observability plane backed by SQLite. Every trace, span, eval score, and guardrail event lives in the database defined by `OBS_DB`, using the schema in `observability/schema.sql`. If you need dashboards or alerting, query the database directly or replicate the data elsewhere—but the default path is SQLite only.
+
+### Thin instrumentation wrapper
+
+Create a small module (e.g., `src/observability.ts`) that exposes helpers:
+
+- `startTrace(runId, goal, context, entrypoint)`
+- `recordSpan(traceId, spanType, name, payload, timings)`
+- `recordEval(traceId, dataset, metric, value, threshold, passed)`
+- `recordGuardrail(traceId, rule, severity, status, details)`
+- `completeTrace(runId, status)`
+
+The wrapper should handle inserts into the SQLite tables, JSON-stringify payloads, and ensure writes are non-blocking (e.g., use a job queue or background worker if throughput grows). Because the schema mirrors common tracing formats, you can later stream these rows into OpenTelemetry, Grafana, or any OSS dashboard if needed—but no paid SaaS is required.
+
+### Data to capture
+
+- **`traces`** – one row per request with `run_id`, goal, status.
+- **`spans`** – per LLM/tool/MCP call with payload JSON (prompt, args, latency).
+- **`eval_scores`** – GEPA metrics or external judges tagged by dataset/metric.
+- **`guardrail_events`** – structured output/constraint violations (schema, safety, etc.).
+
+Because it mirrors typical tracing payloads, you can replay rows into any analytics or visualization stack later or query directly for dashboards.
+
+### FAQ: Why SQLite only?
+
+- **Are external observability services required?**  
+  No. For this implementation we standardize on the SQLite schema and the thin wrapper described above.
+
+- **If we capture observability ourselves, is that enough?**  
+  Yes. The schema captures all essential metadata (traces, spans, evals, guardrail hits). You can build lightweight dashboards/reports directly against it or export the data later if requirements grow.
+
+- **Does this mean we are building our own observability library?**  
+  Only a minimal adapter: its job is to write structured rows to SQLite and expose helper functions to the runtime. You are *not* recreating a full SaaS platform; just codifying the logging contract.
+
+- **Should we still consider other libraries?**  
+  Optional. OpenTelemetry SDKs or custom dashboards can ingest the same data if you choose, but the baseline deployment uses only the SQLite wrapper.
+
+- **How does it work end-to-end?**  
+  1. The orchestrator emits trace/span/eval/guardrail objects.  
+  2. The wrapper inserts each event into SQLite (transactional writes, JSON payloads).  
+  3. Downstream scripts/CI jobs can query or export the data for dashboards, alerts, or audits.  
+  4. GEPA metrics and registry promotions reference `run_id` so everything stays correlated.  
+  This keeps observability self-contained, auditable, and free of third-party dependencies.
+
+---
+
+## Tool Connectivity & Runtime Choices
+
+- **MCP-first:** Keep the MCP host/client/server pattern, discover tools lazily, and allow code-exec only when required so the LLM receives the minimum metadata.
+- **Alternative runtimes:** If you deploy inside a queueing or workflow platform, reuse the same Ax/MCP modules and have the host emit traces + registry writes just as the standalone runtime would.
+- **Direct HTTP connectors:** When a partner lacks an MCP server, call the API directly but wrap the request with the same tracing and guardrail hooks used for MCP calls.
+
 ## Experiment Registry
 
 ### Schema (`registry/schema.sql`)
@@ -44,7 +98,7 @@ See `src/registry.ts` (scaffolded in `docs/architecture.md`) for helper function
 ### Promotion Playbook
 
 1. **Write** – After `src/eval-and-optimize.ts` emits an artifact, call `createVersion("ax-artifact", note, artifactJson)`.
-2. **Gate** – Attach automated checks (metric deltas, safety filters) plus manual approvals with `markApproved`.
+2. **Gate** – Attach automated checks (metric deltas, safety filters) plus manual approvals with `markApproved`. Keep a human-in-the-loop before promotion.
 3. **Read** – On service startup or during a hot reload, fetch `latestApproved("ax-artifact")` and call `toolRouter.applyOptimization`.
 4. **Audit** – Store inputs/outputs/metrics for each version to satisfy compliance and regression analysis.
 
@@ -72,6 +126,7 @@ See `src/registry.ts` (scaffolded in `docs/architecture.md`) for helper function
 - Use moderate `numTrials` (e.g., 16) and `maxMetricCalls` to bound cost.
 - Enable `minibatch` to shuffle eval samples and avoid overfitting.
 - Feed validation examples separate from the training minibatches if possible.
+- Focus on well-scoped modules (router/tool caller) with clear eval datasets; keep humans in the approval loop when shipping GEPA-derived artifacts.
 
 ### Promotion & Rollback
 
@@ -83,7 +138,7 @@ See `src/registry.ts` (scaffolded in `docs/architecture.md`) for helper function
 
 ## Production Notes & Differences vs “In-the-Wild”
 
-- Many teams externalize observability/evals (LangSmith, Langfuse, Phoenix). This blueprint keeps optimization close to the code, so add manual gates for safety/compliance.
+- If you later externalize observability/evals, retain the same approval gates for safety/compliance.
 - MCP adoption is increasing, but start with lazy discovery and least-privilege tool catalogs to control cold start time and security exposure.
 - GEPA shines on well-scoped modules (router/tool args). For free-form agents, add LLM judges, safety filters, and more extensive eval suites.
 - Store large artifacts (instructions, demos, eval dumps) in object storage referenced by the registry to keep DB rows light.
